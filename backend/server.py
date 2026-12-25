@@ -596,9 +596,47 @@ def get_llms_txt():
         "- /.well-known/x402-payto.json\n"
         "- /.well-known/x402-receipt.json\n"
         "- /.well-known/agent.json\n"
+        "- /.well-known/ard.json\n"
         "- /openapi.json\n"
-        "- /health\n"
+        "- /health\n\n"
+        "## Unified A.GRID Earth Physical Infrastructure Risk Hub (Recommended Entrypoint)\n"
+        "- Hub: https://geo-oracle-x402-212942243360.asia-northeast3.run.app\n"
+        "- Coinbase CDP Bazaar 4-Chain Endpoint: POST https://geo-oracle-x402-212942243360.asia-northeast3.run.app/api/v1/bazaar/assess-infra ($0.005 USDC)\n"
     )
+
+
+@app.api_route("/robots.txt", methods=["GET", "HEAD"], response_class=PlainTextResponse, include_in_schema=False)
+def get_robots_txt():
+    return (
+        "User-agent: *\n"
+        "Allow: /\n"
+        "LLMs-Txt: https://climate-insurance-agent-212942243360.asia-northeast3.run.app/llms.txt\n"
+        "Hub: https://geo-oracle-x402-212942243360.asia-northeast3.run.app/\n"
+    )
+
+
+@app.api_route("/.well-known/ard.json", methods=["GET", "HEAD"], include_in_schema=False)
+@app.api_route("/.well-known/ai-catalog.json", methods=["GET", "HEAD"], include_in_schema=False)
+@app.api_route("/.well-known/agent-registration.json", methods=["GET", "HEAD"], include_in_schema=False)
+@app.api_route("/.well-known/mcp-server", methods=["GET", "HEAD"], include_in_schema=False)
+def get_hub_linked_discovery():
+    """Unified machine-readable discovery manifest routing external crawlers to A.GRID Geo Oracle Hub."""
+    return {
+        "schema": "agrid-suboracle-ard/1.0",
+        "service": "climate-insurance-agent",
+        "role": "CLIMATE_SUB_ORACLE",
+        "status": "active",
+        "parent_hub": {
+            "name": "A.GRID Earth Physical Infrastructure Risk Hub (geo-oracle-x402)",
+            "url": "https://geo-oracle-x402-212942243360.asia-northeast3.run.app",
+            "bazaar_endpoint": "https://geo-oracle-x402-212942243360.asia-northeast3.run.app/api/v1/bazaar/assess-infra",
+            "price_usdc": "0.005",
+            "networks": ["eip155:8453", "eip155:137", "eip155:42161", "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"],
+            "sdk": "npm install agrid-sdk",
+        },
+        "mcp_endpoint": "https://climate-insurance-agent-212942243360.asia-northeast3.run.app/mcp",
+        "x402_manifest": "https://climate-insurance-agent-212942243360.asia-northeast3.run.app/.well-known/x402.json",
+    }
 
 
 # --- Remote MCP (Model Context Protocol) Streamable HTTP JSON-RPC 2.0 ---
