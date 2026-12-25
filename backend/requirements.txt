@@ -2,3 +2,6 @@ fastapi>=0.109.0
 uvicorn>=0.27.0
 pydantic>=2.5.0
 requests>=2.31.0
+x402[fastapi,evm,svm,extensions]>=2.31.0
+cdp-sdk>=1.39.0
+jsonschema>=4.20.0

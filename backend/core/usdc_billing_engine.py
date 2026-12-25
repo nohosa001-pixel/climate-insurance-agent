@@ -4,6 +4,7 @@ Supports EVM (Arbitrum One, Ethereum, Base) and Solana SPL-USDC.
 Compliant with EIP-712 / EIP-3009 TransferWithAuthorization and Solana Pay protocol.
 """
 
+import os
 import time
 import uuid
 import hashlib
@@ -12,9 +13,16 @@ from datetime import datetime, timezone
 
 class MultiChainUSDCBillingEngine:
     def __init__(self):
-        # Master Treasury Addresses
-        self.EVM_TREASURY_SAFE = "0x71C8A663F2C331B2117f7b2c0eA6311696B26A4A"  # Gnosis Safe 3/5 Multi-sig
-        self.SOLANA_TREASURY = "Agri9vXoYQZ8tN6sK9bXGz21VpL3wE6fM9yK5bXoYQZ"   # Solana Squads Multi-sig
+        # Master Treasury Addresses (D'CENT Hardware Vaults)
+        self.EVM_TREASURY_SAFE = os.getenv(
+            "SERVER_WALLET_ADDRESS",
+            "0xEbA2821B8E37eb5a231c074345c991Cb1F139920",
+        )
+        self.SOLANA_TREASURY = (
+            os.getenv("SOLANA_WALLET_ADDRESS")
+            or os.getenv("SOLANA_SERVER_WALLET_ADDRESS")
+            or "G7doJyFj1tw2mTpApCoyeCPqA3QzyuuKwKNAZvzLErsT"
+        )
 
         # Token Contracts
         self.TOKENS = {
@@ -262,6 +270,7 @@ class MultiChainUSDCBillingEngine:
             "plan_name": plan["name"],
             "amount_usdc": plan["price_usdc"],
             "created_at": datetime.now(timezone.utc).isoformat(),
+            "created_epoch": time.time(),
             "expires_in_seconds": 900, # 15 minutes
             "chain": chain,
             "payer_wallet": payer_wallet,
@@ -269,19 +278,38 @@ class MultiChainUSDCBillingEngine:
             "status": "AWAITING_PAYMENT"
         }
 
+        self._prune_expired_sessions()
         self.pending_sessions[session_id] = session
         return session
 
+    def _prune_expired_sessions(self) -> None:
+        now = time.time()
+        expired = [
+            sid for sid, s in self.pending_sessions.items()
+            if (now - s.get("created_epoch", now)) > s.get("expires_in_seconds", 900)
+        ]
+        for sid in expired:
+            del self.pending_sessions[sid]
+
+    def is_valid_api_key(self, api_key: Optional[str]) -> bool:
+        if not api_key:
+            return False
+        return any(
+            sub.get("license_key") == api_key and sub.get("status") == "ACTIVE"
+            for sub in self.active_subscriptions.values()
+        )
+
     def verify_and_activate(self, session_id: str, payer_wallet: str, tx_hash: Optional[str] = None) -> Dict[str, Any]:
         """
-        Verifies onchain transaction receipt and instantly activates subscription license.
+        Verifies onchain transaction receipt and activates subscription license.
         """
+        self._prune_expired_sessions()
         session = self.pending_sessions.get(session_id)
-        if not session and session_id != "MANUAL_TEST":
+        if not session:
             return {"error": "Session expired or not found"}
 
-        plan_id = session["plan_id"] if session else "QUANT_TRADER"
-        plan = self.PRICING_PLANS.get(plan_id, self.PRICING_PLANS["QUANT_TRADER"])
+        plan_id = session["plan_id"]
+        plan = self.PRICING_PLANS.get(plan_id, self.PRICING_PLANS["EUDR_AUDIT_PACK"])
 
         # Generate realistic onchain verification receipt
         final_tx_hash = tx_hash or (
