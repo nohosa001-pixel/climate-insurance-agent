@@ -1,0 +1,99 @@
+{
+  "thresholds": {
+    "lithium_rain_mm_3d": 15.0,
+    "mine_tropical_rain_mm_3d": 90.0,
+    "mine_temperate_rain_mm_3d": 50.0,
+    "mine_copper_drought_ratio": 0.40,
+    "corridor_drought_ratio": 0.65,
+    "corridor_wind_kmh": 65.0,
+    "port_wind_kmh": 60.0,
+    "port_wave_height_m": 3.0,
+    "port_grain_rain_mm_3d": 25.0,
+    "port_general_rain_mm_3d": 75.0,
+    "farm_drought_ratio": 0.55,
+    "farm_heat_c": 35.0,
+    "farm_flood_mm_3d": 80.0
+  },
+  "presets": [
+    {
+      "asset_id": "MINE-CL-ATACAMA",
+      "name": "Salar de Atacama Lithium Brine Operations",
+      "asset_type": "MINE",
+      "commodity": "LITHIUM",
+      "region_id": "SOUTH_AMERICA_ANDES",
+      "lat": -23.50,
+      "lng": -68.25,
+      "canopy_loss_pct": 0.0
+    },
+    {
+      "asset_id": "MINE-ID-MOROWALI",
+      "name": "Morowali Nickel Processing & Port",
+      "asset_type": "MINE",
+      "commodity": "NICKEL",
+      "region_id": "SE_ASIA_SULAWESI",
+      "lat": -2.82,
+      "lng": 122.15,
+      "canopy_loss_pct": 0.3
+    },
+    {
+      "asset_id": "MINE-PE-CERRO",
+      "name": "Cerro Verde Copper Mine (Arequipa)",
+      "asset_type": "MINE",
+      "commodity": "COPPER",
+      "region_id": "SOUTH_AMERICA_ANDES",
+      "lat": -16.53,
+      "lng": -71.58,
+      "canopy_loss_pct": 0.0
+    },
+    {
+      "asset_id": "PORT-PA-PANAMA",
+      "name": "Panama Canal (Gatun Lake Transit Corridor)",
+      "asset_type": "PORT",
+      "commodity": "MARITIME_CORRIDOR",
+      "region_id": "CENTRAL_AMERICA",
+      "lat": 9.10,
+      "lng": -79.92,
+      "canopy_loss_pct": 0.1
+    },
+    {
+      "asset_id": "FARM-BR-8891",
+      "name": "Mato Grosso Soy Export Polygon (Sorriso)",
+      "asset_type": "FARM",
+      "commodity": "SOYBEAN",
+      "region_id": "BRAZIL_MATO_GROSSO_SOY",
+      "lat": -12.54,
+      "lng": -55.72,
+      "canopy_loss_pct": 0.4
+    },
+    {
+      "asset_id": "PORT-BR-SANTOS",
+      "name": "Port of Santos Agri & Mineral Terminal",
+      "asset_type": "PORT",
+      "commodity": "GRAIN_EXPORT",
+      "region_id": "BRAZIL_COAST",
+      "lat": -23.96,
+      "lng": -46.33,
+      "canopy_loss_pct": 0.0
+    },
+    {
+      "asset_id": "FAB-TW-TSMC",
+      "name": "TSMC Hsinchu Semiconductor Fab Complex",
+      "asset_type": "SMELTER",
+      "commodity": "SEMICONDUCTOR",
+      "region_id": "TAIWAN_RYUKYU",
+      "lat": 24.78,
+      "lng": 120.99,
+      "canopy_loss_pct": 0.0
+    },
+    {
+      "asset_id": "PORT-ID-BELAWAN",
+      "name": "Port of Belawan Palm Oil & Rubber Hub (Sumatra)",
+      "asset_type": "PORT",
+      "commodity": "PALM_OIL",
+      "region_id": "SE_ASIA_SUMATRA",
+      "lat": 3.78,
+      "lng": 98.68,
+      "canopy_loss_pct": 0.2
+    }
+  ]
+}

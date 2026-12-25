@@ -1,15 +1,17 @@
 """
-Security Gate for Trade-Enabling Climate & Compliance Oracle Subsystem (v3.0)
-Provides institutional validation across:
+Security Gate for Trade-Enabling Climate & Compliance Oracle Subsystem (v3.3)
+Provides institutional validation with optional SQLite persistence across:
 1. Gate 0: Multi-Source BFT Oracle Consensus & Divergence Guard
 2. Gate 1: EUDR (EU Deforestation Regulation) Satellite Geofence Compliance Audit
-3. Gate 2: Emergency Circuit Breaker & Audit Trail
+3. Gate 2: Persistent Emergency Circuit Breaker & Audit Trail
 """
 
 import datetime
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
+
+from core.storage import OracleStateStore
 
 
 @dataclass
@@ -26,9 +28,15 @@ class SecurityAuditRecord:
 class AutonomousSecurityGate:
     """Validates multi-source oracle consensus, EUDR compliance, and emergency kill-switch state."""
 
-    def __init__(self, variance_threshold_pct: float = 8.5, max_audit_log: int = 40):
+    def __init__(
+        self,
+        variance_threshold_pct: float = 8.5,
+        max_audit_log: int = 40,
+        store: Optional[OracleStateStore] = None,
+    ):
         self.variance_threshold_pct = variance_threshold_pct
         self.max_audit_log = max_audit_log
+        self.store = store
 
         self.circuit_breaker_active = False
         self.circuit_breaker_reason = ""
@@ -38,11 +46,20 @@ class AutonomousSecurityGate:
         self.total_blocked_actions = 0
         self.total_verified_actions = 0
 
+        if self.store is not None:
+            cb = self.store.load_circuit_breaker()
+            self.circuit_breaker_active = cb["active"]
+            self.circuit_breaker_reason = cb["reason"]
+            self.circuit_breaker_tripped_at = cb["tripped_at"]
+            self.audit_log = self.store.get_recent_audit_logs(limit=self.max_audit_log)
+
     def trip_circuit_breaker(self, reason: str) -> None:
         """Immediately halts automated trade clearance approvals."""
         self.circuit_breaker_active = True
         self.circuit_breaker_reason = reason
         self.circuit_breaker_tripped_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        if self.store is not None:
+            self.store.save_circuit_breaker(True, reason, self.circuit_breaker_tripped_at)
         self._record_audit(
             action_type="CIRCUIT_BREAKER_TRIP",
             is_approved=False,
@@ -56,6 +73,8 @@ class AutonomousSecurityGate:
         self.circuit_breaker_active = False
         self.circuit_breaker_reason = ""
         self.circuit_breaker_tripped_at = None
+        if self.store is not None:
+            self.store.save_circuit_breaker(False, "", None)
         self._record_audit(
             action_type="CIRCUIT_BREAKER_RESET",
             is_approved=True,
@@ -69,9 +88,7 @@ class AutonomousSecurityGate:
         region_id: str,
         oracle_readings: List[Dict[str, Any]],
     ) -> Tuple[bool, float, str]:
-        """
-        Gate 0: Multi-source BFT Oracle Consensus check across independent climate feeds.
-        """
+        """Gate 0: Multi-source BFT Oracle Consensus check across independent climate feeds."""
         if len(oracle_readings) < 2:
             verdict = "REJECTED: Insufficient independent oracle nodes (requires >= 2)"
             self._record_audit("EIP712_ORACLE", False, 0.85, verdict, {"region_id": region_id})
@@ -110,10 +127,7 @@ class AutonomousSecurityGate:
         farm_polygon_id: str,
         canopy_cover_loss_pct: float,
     ) -> Tuple[bool, float, str]:
-        """
-        Gate 1: EUDR (EU Deforestation Regulation) Satellite Geofence Audit.
-        Verifies deforestation-free compliance (canopy loss <= 1.0% since Dec 2020).
-        """
+        """Gate 1: EUDR Satellite Geofence Audit (canopy loss <= 1.0% since Dec 2020)."""
         if canopy_cover_loss_pct > 1.0:
             verdict = (
                 f"REJECTED: EUDR Non-Compliant! Forest canopy loss "
@@ -164,10 +178,12 @@ class AutonomousSecurityGate:
             risk_score=risk_score,
             verdict=verdict,
             details=details,
-        )
-        self.audit_log.insert(0, record.__dict__)
+        ).__dict__
+        self.audit_log.insert(0, record)
         if len(self.audit_log) > self.max_audit_log:
             self.audit_log = self.audit_log[: self.max_audit_log]
+        if self.store is not None:
+            self.store.record_audit_log(record)
 
     def get_security_status(self) -> Dict[str, Any]:
         """Returns security gate health metrics and recent audit trail."""
@@ -178,5 +194,6 @@ class AutonomousSecurityGate:
             "variance_threshold_pct": self.variance_threshold_pct,
             "total_verified_actions": self.total_verified_actions,
             "total_blocked_actions": self.total_blocked_actions,
+            "persistent_storage": self.store is not None,
             "recent_audits": self.audit_log[:8],
         }

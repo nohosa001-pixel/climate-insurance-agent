@@ -1,19 +1,52 @@
 """
-Trade-Enabling Climate & Compliance Oracle Subsystem (v3.2 - Climatology & Multi-Source BFT)
-Models how physical weather anomalies actually impact specific trade assets & commodities
-using coordinate-specific multi-year climatology and independent multi-source BFT verification
-(Open-Meteo ECMWF + NASA POWER MERRA-2).
+Trade-Enabling Climate & Compliance Oracle Subsystem (v3.3 - Production Hardened)
+Features:
+- Coordinate-specific multi-year climatology (NASA POWER) & asset/commodity impact calibration
+- Multi-source BFT verification (Open-Meteo ECMWF + NASA POWER MERRA-2)
+- Thread-safe Bounded TTL-LRU caches & upstream failure cooldown (negative cache)
+- Connection pooling (requests.Session) & parallel route evaluation (ThreadPoolExecutor)
+- SQLite proof persistence & operational telemetry metrics
 """
 
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import hashlib
+import json
 import math
+import os
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
 import requests
 
+from core.geo_utils import parse_geojson_polygon
 from core.security_gate import AutonomousSecurityGate
+from core.storage import OracleStateStore
+from core.webhooks import WebhookDispatcher
+
+
+DEFAULT_THRESHOLDS: Dict[str, float] = {
+    "lithium_rain_mm_3d": 15.0,
+    "mine_tropical_rain_mm_3d": 90.0,
+    "mine_temperate_rain_mm_3d": 50.0,
+    "mine_copper_drought_ratio": 0.40,
+    "corridor_drought_ratio": 0.65,
+    "corridor_wind_kmh": 65.0,
+    "port_wind_kmh": 60.0,
+    "port_wave_height_m": 3.0,
+    "port_grain_rain_mm_3d": 25.0,
+    "port_general_rain_mm_3d": 75.0,
+    "farm_drought_ratio": 0.55,
+    "farm_heat_c": 35.0,
+    "farm_flood_mm_3d": 80.0,
+}
+
+DEFAULT_CONFIG_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "config",
+    "trade_oracle_config.json",
+)
 
 
 TRADE_HUB_PRESETS: List[Dict[str, Any]] = [
@@ -109,6 +142,7 @@ UNIFIED_TRADE_HAZARD_SCHEMA: Dict[str, Any] = {
         "FLOOD_PRECIP",
         "DROUGHT",
         "HIGH_WIND",
+        "HIGH_SWELL",
         "DEFORESTATION",
         "SEISMIC",
     ],
@@ -132,9 +166,58 @@ UNIFIED_TRADE_HAZARD_SCHEMA: Dict[str, Any] = {
 _MONTH_KEYS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
 
 
+class BoundedTTLCache:
+    """Thread-safe LRU cache with TTL expiration and bounded memory."""
+
+    def __init__(self, maxsize: int = 1024, ttl_seconds: int = 900):
+        self.maxsize = max(1, maxsize)
+        self.ttl_seconds = ttl_seconds
+        self._lock = threading.Lock()
+        self._data: OrderedDict[Any, Tuple[float, Any]] = OrderedDict()
+        self.hits = 0
+        self.misses = 0
+        self.evictions = 0
+
+    def get(self, key: Any) -> Optional[Any]:
+        now = time.time()
+        with self._lock:
+            entry = self._data.get(key)
+            if entry is None:
+                self.misses += 1
+                return None
+            ts, value = entry
+            if (now - ts) >= self.ttl_seconds:
+                del self._data[key]
+                self.misses += 1
+                return None
+            self._data.move_to_end(key)
+            self.hits += 1
+            return value
+
+    def set(self, key: Any, value: Any) -> None:
+        now = time.time()
+        with self._lock:
+            if key in self._data:
+                self._data.move_to_end(key)
+            self._data[key] = (now, value)
+            while len(self._data) > self.maxsize:
+                self._data.popitem(last=False)
+                self.evictions += 1
+
+    def stats(self) -> Dict[str, int]:
+        with self._lock:
+            return {
+                "size": len(self._data),
+                "maxsize": self.maxsize,
+                "hits": self.hits,
+                "misses": self.misses,
+                "evictions": self.evictions,
+            }
+
+
 class TradeClimateOracle:
     """
-    Impact-calibrated, climatology-normalized, multi-source BFT climate & EUDR oracle.
+    Production-hardened, climatology-normalized, multi-source BFT climate & EUDR oracle.
     """
 
     SUBSYSTEM_ID = "CLIMATE_ORACLE"
@@ -142,25 +225,96 @@ class TradeClimateOracle:
     def __init__(
         self,
         security_gate: Optional[AutonomousSecurityGate] = None,
+        store: Optional[OracleStateStore] = None,
+        webhook_dispatcher: Optional[WebhookDispatcher] = None,
+        config_path: Optional[str] = None,
         cache_ttl_seconds: int = 900,
         climatology_ttl_seconds: int = 86400,
-        request_timeout_seconds: float = 1.5,
+        cache_maxsize: int = 1024,
+        failure_cooldown_seconds: int = 60,
+        request_timeout_seconds: float = 3.5,
     ):
-        self.security_gate = security_gate or AutonomousSecurityGate()
-        self.cache_ttl_seconds = cache_ttl_seconds
-        self.climatology_ttl_seconds = climatology_ttl_seconds
+        self.security_gate = security_gate or AutonomousSecurityGate(store=store)
+        self.store = store
+        self.webhook_dispatcher = webhook_dispatcher
+        self.config_path = config_path or DEFAULT_CONFIG_PATH
+        self.thresholds: Dict[str, float] = dict(DEFAULT_THRESHOLDS)
+        self.presets: List[Dict[str, Any]] = list(TRADE_HUB_PRESETS)
+        self.reload_config()
+
+        self.failure_cooldown_seconds = failure_cooldown_seconds
         self.request_timeout_seconds = request_timeout_seconds
-        self._weather_cache: Dict[Tuple[float, float], Tuple[float, Dict[str, Any]]] = {}
-        self._nasa_daily_cache: Dict[Tuple[float, float], Tuple[float, Dict[str, Any]]] = {}
-        self._climatology_cache: Dict[Tuple[float, float, int], Tuple[float, Dict[str, float]]] = {}
+
+        self._session = requests.Session()
+        self._weather_cache = BoundedTTLCache(maxsize=cache_maxsize, ttl_seconds=cache_ttl_seconds)
+        self._marine_cache = BoundedTTLCache(maxsize=cache_maxsize, ttl_seconds=cache_ttl_seconds)
+        self._nasa_daily_cache = BoundedTTLCache(maxsize=cache_maxsize, ttl_seconds=cache_ttl_seconds)
+        self._climatology_cache = BoundedTTLCache(maxsize=cache_maxsize, ttl_seconds=climatology_ttl_seconds)
+
+        self._metrics_lock = threading.Lock()
+        self._cooldown_until: Dict[str, float] = {}
+        self._metrics: Dict[str, int] = {
+            "total_assessments": 0,
+            "live_open_meteo_ok": 0,
+            "open_meteo_fallbacks": 0,
+            "live_marine_ok": 0,
+            "marine_fallbacks": 0,
+            "nasa_climatology_ok": 0,
+            "nasa_climatology_fallbacks": 0,
+            "nasa_daily_ok": 0,
+            "nasa_daily_fallbacks": 0,
+            "cooldown_skips": 0,
+            "bft_rejections": 0,
+        }
+
+    def reload_config(self) -> Dict[str, Any]:
+        """Hot-reload external JSON thresholds & hub presets without restarting the service."""
+        if not os.path.exists(self.config_path):
+            return {"loaded": False, "config_path": self.config_path, "preset_count": len(self.presets)}
+        with open(self.config_path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        loaded_thresholds = raw.get("thresholds", {})
+        if isinstance(loaded_thresholds, dict):
+            merged = dict(DEFAULT_THRESHOLDS)
+            merged.update({k: float(v) for k, v in loaded_thresholds.items()})
+            self.thresholds = merged
+        loaded_presets = raw.get("presets")
+        if isinstance(loaded_presets, list) and loaded_presets:
+            self.presets = loaded_presets
+        return {
+            "loaded": True,
+            "config_path": self.config_path,
+            "preset_count": len(self.presets),
+            "threshold_count": len(self.thresholds),
+        }
+
+    def _inc_metric(self, name: str, delta: int = 1) -> None:
+        with self._metrics_lock:
+            self._metrics[name] = self._metrics.get(name, 0) + delta
+
+    def _is_in_cooldown(self, provider: str) -> bool:
+        with self._metrics_lock:
+            until = self._cooldown_until.get(provider, 0.0)
+        if time.time() < until:
+            self._inc_metric("cooldown_skips")
+            return True
+        return False
+
+    def _trigger_cooldown(self, provider: str) -> None:
+        if self.failure_cooldown_seconds > 0:
+            with self._metrics_lock:
+                self._cooldown_until[provider] = time.time() + self.failure_cooldown_seconds
 
     def _fetch_open_meteo(self, lat: float, lng: float) -> Tuple[str, Dict[str, Any]]:
-        """Fetch 30-day history + 3-day forecast from Open-Meteo for anomaly-based impact scoring."""
+        """Fetch 30-day history + 3-day forecast from Open-Meteo with bounded cache & cooldown."""
         key = (round(lat, 2), round(lng, 2))
-        now = time.time()
         cached = self._weather_cache.get(key)
-        if cached and (now - cached[0]) < self.cache_ttl_seconds:
-            return "LIVE_OPEN_METEO_CACHED", cached[1]
+        if cached is not None:
+            return "LIVE_OPEN_METEO_CACHED", cached
+
+        if self._is_in_cooldown("open_meteo"):
+            self._inc_metric("open_meteo_fallbacks")
+            return "SYNTHETIC_FALLBACK", self._synthetic_weather(lat, lng)
 
         url = "https://api.open-meteo.com/v1/forecast"
         params = {
@@ -173,7 +327,7 @@ class TradeClimateOracle:
             "timezone": "UTC",
         }
         try:
-            resp = requests.get(url, params=params, timeout=self.request_timeout_seconds)
+            resp = self._session.get(url, params=params, timeout=self.request_timeout_seconds)
             resp.raise_for_status()
             data = resp.json()
             current = data.get("current", {})
@@ -199,19 +353,69 @@ class TradeClimateOracle:
                 "precip_30d_mm": round(precip_30d, 1),
                 "wind_max_3d_kmh": round(wind_max_3d, 1),
             }
-            self._weather_cache[key] = (now, parsed)
+            self._weather_cache.set(key, parsed)
+            self._inc_metric("live_open_meteo_ok")
             return "LIVE_OPEN_METEO", parsed
         except Exception:
+            self._trigger_cooldown("open_meteo")
+            self._inc_metric("open_meteo_fallbacks")
             return "SYNTHETIC_FALLBACK", self._synthetic_weather(lat, lng)
+
+    def _fetch_open_meteo_marine(self, lat: float, lng: float) -> Tuple[str, Optional[Dict[str, float]]]:
+        """Fetch 3-day wave & swell height forecast from Open-Meteo Marine API (PORT assets only)."""
+        key = (round(lat, 2), round(lng, 2))
+        cached = self._marine_cache.get(key)
+        if cached is not None:
+            return "LIVE_MARINE_CACHED", cached
+
+        if self._is_in_cooldown("open_meteo_marine"):
+            self._inc_metric("marine_fallbacks")
+            return "MARINE_UNAVAILABLE", None
+
+        url = "https://marine-api.open-meteo.com/v1/marine"
+        params = {
+            "latitude": key[0],
+            "longitude": key[1],
+            "daily": "wave_height_max,swell_wave_height_max",
+            "forecast_days": 3,
+            "timezone": "UTC",
+        }
+        try:
+            resp = self._session.get(url, params=params, timeout=self.request_timeout_seconds)
+            resp.raise_for_status()
+            daily = resp.json().get("daily", {})
+            waves = [float(x) for x in daily.get("wave_height_max", []) if x is not None]
+            swells = [float(x) for x in daily.get("swell_wave_height_max", []) if x is not None]
+            if not waves and not swells:
+                self._inc_metric("marine_fallbacks")
+                return "MARINE_UNAVAILABLE", None
+            parsed = {
+                "wave_height_max_3d_m": round(max(waves), 2) if waves else 0.0,
+                "swell_wave_height_max_3d_m": round(max(swells), 2) if swells else 0.0,
+            }
+            self._marine_cache.set(key, parsed)
+            self._inc_metric("live_marine_ok")
+            return "LIVE_MARINE", parsed
+        except Exception:
+            self._trigger_cooldown("open_meteo_marine")
+            self._inc_metric("marine_fallbacks")
+            return "MARINE_UNAVAILABLE", None
 
     def _fetch_nasa_power_climatology(self, lat: float, lng: float) -> Tuple[str, Dict[str, float]]:
         """Fetch coordinate-specific multi-year monthly climatology from NASA POWER API."""
         month_idx = datetime.datetime.now(datetime.timezone.utc).month
         key = (round(lat, 2), round(lng, 2), month_idx)
-        now = time.time()
         cached = self._climatology_cache.get(key)
-        if cached and (now - cached[0]) < self.climatology_ttl_seconds:
-            return "NASA_POWER_CLIMATOLOGY_CACHED", cached[1]
+        if cached is not None:
+            return "NASA_POWER_CLIMATOLOGY_CACHED", cached
+
+        fallback_baseline = {
+            "expected_30d_precip_mm": self._expected_30d_precip_mm(lat),
+            "norm_temp_max_c": round(14.0 + 18.0 * math.cos(math.radians(lat)), 1),
+        }
+        if self._is_in_cooldown("nasa_climatology"):
+            self._inc_metric("nasa_climatology_fallbacks")
+            return "LATITUDE_BAND_FALLBACK", fallback_baseline
 
         url = "https://power.larc.nasa.gov/api/temporal/climatology/point"
         params = {
@@ -222,33 +426,34 @@ class TradeClimateOracle:
             "format": "JSON",
         }
         try:
-            resp = requests.get(url, params=params, timeout=self.request_timeout_seconds)
+            resp = self._session.get(url, params=params, timeout=self.request_timeout_seconds)
             resp.raise_for_status()
             param_data = resp.json().get("properties", {}).get("parameter", {})
             month_key = _MONTH_KEYS[month_idx - 1]
-            daily_precip = float(param_data.get("PRECTOTCORR", {}).get(month_key, 2.0))
+            daily_precip = max(0.0, float(param_data.get("PRECTOTCORR", {}).get(month_key, 2.0)))
             norm_temp_max = float(param_data.get("T2M_MAX", {}).get(month_key, 26.0))
-            if daily_precip < 0:
-                daily_precip = 0.0
             baseline = {
                 "expected_30d_precip_mm": round(daily_precip * 30.0, 1),
                 "norm_temp_max_c": round(norm_temp_max, 1),
             }
-            self._climatology_cache[key] = (now, baseline)
+            self._climatology_cache.set(key, baseline)
+            self._inc_metric("nasa_climatology_ok")
             return "NASA_POWER_CLIMATOLOGY", baseline
         except Exception:
-            return "LATITUDE_BAND_FALLBACK", {
-                "expected_30d_precip_mm": self._expected_30d_precip_mm(lat),
-                "norm_temp_max_c": round(14.0 + 18.0 * math.cos(math.radians(lat)), 1),
-            }
+            self._trigger_cooldown("nasa_climatology")
+            self._inc_metric("nasa_climatology_fallbacks")
+            return "LATITUDE_BAND_FALLBACK", fallback_baseline
 
     def _fetch_nasa_power_recent(self, lat: float, lng: float) -> Optional[Dict[str, float]]:
         """Fetch independent recent daily observation from NASA POWER MERRA-2 for BFT cross-check."""
         key = (round(lat, 2), round(lng, 2))
-        now = time.time()
         cached = self._nasa_daily_cache.get(key)
-        if cached and (now - cached[0]) < self.cache_ttl_seconds:
-            return cached[1]
+        if cached is not None:
+            return cached
+
+        if self._is_in_cooldown("nasa_daily"):
+            self._inc_metric("nasa_daily_fallbacks")
+            return None
 
         end_dt = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=2)
         start_dt = end_dt - datetime.timedelta(days=4)
@@ -263,20 +468,24 @@ class TradeClimateOracle:
             "format": "JSON",
         }
         try:
-            resp = requests.get(url, params=params, timeout=self.request_timeout_seconds)
+            resp = self._session.get(url, params=params, timeout=self.request_timeout_seconds)
             resp.raise_for_status()
             param_data = resp.json().get("properties", {}).get("parameter", {})
             precip_vals = [float(v) for v in param_data.get("PRECTOTCORR", {}).values() if v is not None and float(v) >= 0]
             temp_vals = [float(v) for v in param_data.get("T2M_MAX", {}).values() if v is not None and float(v) > -90]
             if not precip_vals or not temp_vals:
+                self._inc_metric("nasa_daily_fallbacks")
                 return None
             parsed = {
                 "precip_3d_mm": round(sum(precip_vals[-3:]), 1),
                 "temp_c": round(sum(temp_vals[-3:]) / min(3, len(temp_vals)), 1),
             }
-            self._nasa_daily_cache[key] = (now, parsed)
+            self._nasa_daily_cache.set(key, parsed)
+            self._inc_metric("nasa_daily_ok")
             return parsed
         except Exception:
+            self._trigger_cooldown("nasa_daily")
+            self._inc_metric("nasa_daily_fallbacks")
             return None
 
     @staticmethod
@@ -320,6 +529,69 @@ class TradeClimateOracle:
         """Convert temp & 3-day precipitation into normalized root-zone moisture proxy (%)."""
         return round(max(5.0, min(45.0, 22.0 + (precip_3d_mm * 0.15) - max(0.0, temp_c - 25.0) * 0.4)), 1)
 
+    @staticmethod
+    def _compute_data_confidence(
+        source_mode: str,
+        climatology_mode: str,
+        bft_mode: str,
+        bft_ok: bool,
+        polygon_metrics: Optional[Dict[str, Any]],
+        marine_mode: Optional[str],
+    ) -> Dict[str, Any]:
+        """Compute 4-axis quantitative certainty score for M2M execution gating."""
+        # 1. Source Provenance (max 0.35)
+        if source_mode in ("LIVE_OPEN_METEO", "LIVE_OPEN_METEO_CACHED", "TELEMETRY_OVERRIDE"):
+            source_pts = 0.35
+        else:
+            source_pts = 0.10
+
+        # 2. Multi-Source BFT Agreement (max 0.35)
+        if not bft_ok:
+            bft_pts = 0.0
+        elif bft_mode == "MULTI_SOURCE_LIVE_BFT":
+            bft_pts = 0.35
+        else:
+            bft_pts = 0.20
+
+        # 3. Climatology Precision (max 0.15)
+        if climatology_mode in ("NASA_POWER_CLIMATOLOGY", "NASA_POWER_CLIMATOLOGY_CACHED", "CLIMATOLOGY_OVERRIDE"):
+            clim_pts = 0.15
+        else:
+            clim_pts = 0.07
+
+        # 4. Freshness & Verification Depth (max 0.15)
+        depth_pts = 0.10
+        if source_mode == "LIVE_OPEN_METEO" or polygon_metrics is not None or marine_mode in ("LIVE_MARINE", "MARINE_OVERRIDE"):
+            depth_pts = 0.15
+
+        score = round(min(1.0, source_pts + bft_pts + clim_pts + depth_pts), 2)
+
+        # Hard safety downgrade when BFT fails or offline fallback is active
+        if not bft_ok or source_mode == "SYNTHETIC_FALLBACK":
+            grade = "LOW"
+            recommended_execution = "MANUAL_REVIEW"
+        elif score >= 0.80:
+            grade = "HIGH"
+            recommended_execution = "AUTO"
+        elif score >= 0.55:
+            grade = "MEDIUM"
+            recommended_execution = "AUTO"
+        else:
+            grade = "LOW"
+            recommended_execution = "MANUAL_REVIEW"
+
+        return {
+            "score": score,
+            "grade": grade,
+            "recommended_execution": recommended_execution,
+            "factors": {
+                "source_provenance": source_pts,
+                "bft_agreement": bft_pts,
+                "climatology_precision": clim_pts,
+                "verification_depth": depth_pts,
+            },
+        }
+
     @classmethod
     def _evaluate_trade_impact(
         cls,
@@ -328,11 +600,11 @@ class TradeClimateOracle:
         asset_type: str,
         commodity: str,
         climatology: Optional[Dict[str, float]] = None,
+        thresholds: Optional[Dict[str, float]] = None,
+        marine: Optional[Dict[str, float]] = None,
     ) -> Dict[str, Any]:
-        """
-        Translate physical weather into asset- and commodity-specific operational trade impact
-        relative to coordinate-specific historical climatology.
-        """
+        """Translate physical weather into asset- and commodity-specific operational trade impact."""
+        th = thresholds or DEFAULT_THRESHOLDS
         a_type = asset_type.upper()
         comm = commodity.upper()
 
@@ -352,38 +624,46 @@ class TradeClimateOracle:
 
         if a_type == "MINE" and comm == "LITHIUM":
             profile = "MINE:LITHIUM_BRINE"
-            rain_score = max(0.0, (precip_3d - 15.0) * 2.2)
+            rain_score = max(0.0, (precip_3d - th["lithium_rain_mm_3d"]) * 2.2)
             scores.append(("FLOOD_PRECIP", rain_score, "BRINE_DILUTION_RISK", f"Unexpected 3d rainfall ({precip_3d:.1f}mm) dilutes solar evaporation ponds"))
 
         elif a_type == "MINE":
             profile = f"MINE:{comm}"
-            rain_threshold = 90.0 if expected_30d >= 120.0 else 50.0
+            rain_threshold = th["mine_tropical_rain_mm_3d"] if expected_30d >= 120.0 else th["mine_temperate_rain_mm_3d"]
             flood_score = max(0.0, (precip_3d - rain_threshold) * 1.1)
             scores.append(("FLOOD_PRECIP", flood_score, "HAUL_ROAD_FLOOD_RISK", f"Heavy 3d rainfall ({precip_3d:.1f}mm > {rain_threshold:.0f}mm) risks pit flooding & high-moisture ore halt"))
             if comm in ("COPPER", "GOLD"):
-                water_deficit_score = max(0.0, (0.40 - precip_30d_ratio) * 140.0) if expected_30d >= 40.0 else 0.0
+                water_deficit_score = max(0.0, (th["mine_copper_drought_ratio"] - precip_30d_ratio) * 140.0) if expected_30d >= 40.0 else 0.0
                 scores.append(("DROUGHT", water_deficit_score, "WATER_SUPPLY_SHORTAGE", f"30d precipitation at {precip_30d_ratio*100:.0f}% of local norm ({expected_30d:.0f}mm) strains ore processing water"))
 
         elif a_type == "PORT" and comm == "MARITIME_CORRIDOR":
             profile = "PORT:MARITIME_CORRIDOR"
-            draft_score = max(0.0, (0.65 - precip_30d_ratio) * 135.0)
-            wind_score = max(0.0, (wind_3d - 65.0) * 1.8)
+            draft_score = max(0.0, (th["corridor_drought_ratio"] - precip_30d_ratio) * 135.0)
+            wind_score = max(0.0, (wind_3d - th["corridor_wind_kmh"]) * 1.8)
             scores.append(("DROUGHT", draft_score, "DRAFT_RESTRICTION_RISK", f"30d basin rainfall ({precip_30d:.1f}mm vs {expected_30d:.0f}mm norm, {precip_30d_anomaly_pct:+.1f}%) threatens lock/draft capacity"))
             scores.append(("HIGH_WIND", wind_score, "VESSEL_TRANSIT_SUSPENSION", f"Gale-force gusts ({wind_3d:.1f} km/h) disrupt pilotage & lock approaches"))
+            if marine and marine.get("wave_height_max_3d_m", 0.0) > 0.0:
+                wave_m = marine["wave_height_max_3d_m"]
+                wave_score = max(0.0, (wave_m - th["port_wave_height_m"]) * 28.0)
+                scores.append(("HIGH_SWELL", wave_score, "HIGH_SWELL_BERTH_HALT", f"3d max wave height ({wave_m:.1f}m > {th['port_wave_height_m']:.1f}m) disrupts canal approach & pilotage"))
 
         elif a_type == "PORT":
             profile = f"PORT:{comm}"
-            wind_score = max(0.0, (wind_3d - 60.0) * 1.7)
-            scores.append(("HIGH_WIND", wind_score, "CRANE_AND_BERTH_DELAY", f"Terminal wind gusts ({wind_3d:.1f} km/h > 60 km/h) risk gantry crane shutdown"))
-            rain_thresh = 25.0 if comm in ("GRAIN_EXPORT", "SOYBEAN", "CORN", "WHEAT", "SUGAR") else 75.0
+            wind_score = max(0.0, (wind_3d - th["port_wind_kmh"]) * 1.7)
+            scores.append(("HIGH_WIND", wind_score, "CRANE_AND_BERTH_DELAY", f"Terminal wind gusts ({wind_3d:.1f} km/h > {th['port_wind_kmh']:.0f} km/h) risk gantry crane shutdown"))
+            rain_thresh = th["port_grain_rain_mm_3d"] if comm in ("GRAIN_EXPORT", "SOYBEAN", "CORN", "WHEAT", "SUGAR") else th["port_general_rain_mm_3d"]
             rain_score = max(0.0, (precip_3d - rain_thresh) * 1.3)
             scores.append(("FLOOD_PRECIP", rain_score, "SHIPLOADING_HALT_RISK", f"3d rainfall ({precip_3d:.1f}mm > {rain_thresh:.0f}mm) halts open-hatch cargo loading"))
+            if marine and marine.get("wave_height_max_3d_m", 0.0) > 0.0:
+                wave_m = marine["wave_height_max_3d_m"]
+                wave_score = max(0.0, (wave_m - th["port_wave_height_m"]) * 28.0)
+                scores.append(("HIGH_SWELL", wave_score, "HIGH_SWELL_BERTH_HALT", f"3d max wave height ({wave_m:.1f}m > {th['port_wave_height_m']:.1f}m) risks vessel berthing & unloading halt"))
 
         else:
             profile = f"FARM:{comm}"
-            drought_score = max(0.0, (0.55 - precip_30d_ratio) * 145.0) if expected_30d >= 25.0 else 0.0
-            heat_score = max(0.0, (max_temp - 35.0) * 5.5) + max(0.0, (temp_anomaly - 5.0) * 4.0)
-            flood_score = max(0.0, (precip_3d - 80.0) * 1.1)
+            drought_score = max(0.0, (th["farm_drought_ratio"] - precip_30d_ratio) * 145.0) if expected_30d >= 25.0 else 0.0
+            heat_score = max(0.0, (max_temp - th["farm_heat_c"]) * 5.5) + max(0.0, (temp_anomaly - 5.0) * 4.0)
+            flood_score = max(0.0, (precip_3d - th["farm_flood_mm_3d"]) * 1.1)
             scores.append(("DROUGHT", drought_score, "CROP_MOISTURE_STRESS", f"30d rainfall deficit ({precip_30d_anomaly_pct:+.1f}% vs {expected_30d:.0f}mm local norm) stresses yield"))
             scores.append(("HEATWAVE", heat_score, "THERMAL_YIELD_STRESS", f"Peak 3d temp ({max_temp:.1f}°C, {temp_anomaly:+.1f}°C vs local norm) risks pollination/crop loss"))
             scores.append(("FLOOD_PRECIP", flood_score, "HARVEST_FIELD_FLOODING", f"Excess 3d rain ({precip_3d:.1f}mm) blocks harvest & inland trucking"))
@@ -414,6 +694,8 @@ class TradeClimateOracle:
                     "max_temp_3d_c": max_temp,
                     "norm_temp_max_c": baseline_temp,
                     "wind_max_3d_kmh": wind_3d,
+                    "wave_height_max_3d_m": marine.get("wave_height_max_3d_m") if marine else None,
+                    "swell_wave_height_max_3d_m": marine.get("swell_wave_height_max_3d_m") if marine else None,
                 },
                 "impact_rationale": rationale,
             },
@@ -422,60 +704,83 @@ class TradeClimateOracle:
     def assess_asset(
         self,
         asset_id: str,
-        lat: float,
-        lng: float,
+        lat: Optional[float] = None,
+        lng: Optional[float] = None,
         asset_type: str = "PORT",
         commodity: str = "GENERAL",
         region_id: Optional[str] = None,
         polygon_id: Optional[str] = None,
+        geojson_polygon: Optional[Dict[str, Any]] = None,
         canopy_loss_pct: float = 0.0,
         use_live_feed: bool = True,
         telemetry_override: Optional[Dict[str, Any]] = None,
         climatology_override: Optional[Dict[str, float]] = None,
         secondary_feed_override: Optional[Dict[str, float]] = None,
+        marine_override: Optional[Dict[str, float]] = None,
     ) -> Dict[str, Any]:
-        """Evaluate asset-specific climate impact, multi-source BFT consensus, and EUDR compliance."""
+        """Evaluate asset-specific climate/marine impact, multi-source BFT consensus, and data confidence."""
+        self._inc_metric("total_assessments")
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        nasa_recent_prefetched: Optional[Dict[str, float]] = None
 
-        if use_live_feed and telemetry_override is None and climatology_override is None and secondary_feed_override is None:
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                fut_om = pool.submit(self._fetch_open_meteo, lat, lng)
-                fut_clim = pool.submit(self._fetch_nasa_power_climatology, lat, lng)
-                fut_nasa = pool.submit(self._fetch_nasa_power_recent, lat, lng)
-                source_mode, weather = fut_om.result()
-                climatology_mode, climatology = fut_clim.result()
-                nasa_recent_prefetched = fut_nasa.result()
+        polygon_metrics = None
+        if geojson_polygon is not None:
+            polygon_metrics = parse_geojson_polygon(geojson_polygon)
+            if lat is None:
+                lat = polygon_metrics["centroid_lat"]
+            if lng is None:
+                lng = polygon_metrics["centroid_lng"]
+
+        if lat is None or lng is None:
+            raise ValueError("Either (lat, lng) or geojson_polygon must be provided")
+
+        if telemetry_override is not None:
+            source_mode = "TELEMETRY_OVERRIDE"
+            weather = telemetry_override
+        elif use_live_feed:
+            source_mode, weather = self._fetch_open_meteo(lat, lng)
         else:
-            if telemetry_override is not None:
-                source_mode = "TELEMETRY_OVERRIDE"
-                weather = telemetry_override
-            elif use_live_feed:
-                source_mode, weather = self._fetch_open_meteo(lat, lng)
-            else:
-                source_mode, weather = "SYNTHETIC_BASELINE", self._synthetic_weather(lat, lng)
+            source_mode, weather = "SYNTHETIC_BASELINE", self._synthetic_weather(lat, lng)
 
-            if climatology_override is not None:
-                climatology_mode = "CLIMATOLOGY_OVERRIDE"
-                climatology = climatology_override
-            elif use_live_feed:
-                climatology_mode, climatology = self._fetch_nasa_power_climatology(lat, lng)
-            else:
-                climatology_mode = "LATITUDE_BAND_BASELINE"
-                climatology = {
-                    "expected_30d_precip_mm": self._expected_30d_precip_mm(lat),
-                    "norm_temp_max_c": weather.get("temp_30d_avg_c", weather["temp_c"]),
-                }
+        if climatology_override is not None:
+            climatology_mode = "CLIMATOLOGY_OVERRIDE"
+            climatology = climatology_override
+        elif use_live_feed:
+            climatology_mode, climatology = self._fetch_nasa_power_climatology(lat, lng)
+        else:
+            climatology_mode = "LATITUDE_BAND_BASELINE"
+            climatology = {
+                "expected_30d_precip_mm": self._expected_30d_precip_mm(lat),
+                "norm_temp_max_c": weather.get("temp_30d_avg_c", weather["temp_c"]),
+            }
 
-        impact = self._evaluate_trade_impact(weather, lat, asset_type, commodity, climatology=climatology)
+        marine_mode = None
+        marine_data = None
+        if asset_type.upper() == "PORT":
+            if marine_override is not None:
+                marine_mode = "MARINE_OVERRIDE"
+                marine_data = marine_override
+            elif use_live_feed:
+                marine_mode, marine_data = self._fetch_open_meteo_marine(lat, lng)
+
+        impact = self._evaluate_trade_impact(
+            weather,
+            lat,
+            asset_type,
+            commodity,
+            climatology=climatology,
+            thresholds=self.thresholds,
+            marine=marine_data,
+        )
         impact["impact_assessment"]["climatology_source"] = climatology_mode
+        if marine_mode:
+            impact["impact_assessment"]["marine_source"] = marine_mode
         hazard_type = impact["hazard_type"]
         severity = impact["severity_score"]
 
         # EUDR compliance check when agricultural or polygon audit is supplied
         eudr_compliant = True
         eudr_verdict = "NOT_APPLICABLE"
-        if asset_type.upper() == "FARM" or polygon_id or canopy_loss_pct > 0.0:
+        if asset_type.upper() == "FARM" or polygon_id or geojson_polygon is not None or canopy_loss_pct > 0.0:
             eudr_compliant, _, eudr_verdict = self.security_gate.audit_eudr_compliance(
                 region_id=region_id or f"GEO_{round(lat, 1)}_{round(lng, 1)}",
                 farm_polygon_id=polygon_id or asset_id,
@@ -492,11 +797,7 @@ class TradeClimateOracle:
         nasa_recent = (
             secondary_feed_override
             if secondary_feed_override is not None
-            else (
-                nasa_recent_prefetched
-                if nasa_recent_prefetched is not None
-                else (self._fetch_nasa_power_recent(lat, lng) if (use_live_feed and telemetry_override is not None) else None)
-            )
+            else (self._fetch_nasa_power_recent(lat, lng) if use_live_feed else None)
         )
         if nasa_recent is not None:
             secondary_sm = self._compute_soil_moisture_proxy(nasa_recent["temp_c"], nasa_recent["precip_3d_mm"])
@@ -514,6 +815,8 @@ class TradeClimateOracle:
             ]
 
         bft_ok, _, bft_verdict = self.security_gate.verify_oracle_consensus(asset_id, bft_nodes)
+        if not bft_ok:
+            self._inc_metric("bft_rejections")
 
         if self.security_gate.circuit_breaker_active:
             trade_action = "HOLD_COMPLIANCE"
@@ -528,24 +831,36 @@ class TradeClimateOracle:
         else:
             trade_action = "CLEAR"
 
-        force_majeure = severity >= 75.0 and hazard_type in ("FLOOD_PRECIP", "HEATWAVE", "DROUGHT", "HIGH_WIND")
-        proof_payload = f"{self.SUBSYSTEM_ID}:{asset_id}:{lat:.4f}:{lng:.4f}:{hazard_type}:{severity}:{now_iso}"
+        force_majeure = severity >= 75.0 and hazard_type in ("FLOOD_PRECIP", "HEATWAVE", "DROUGHT", "HIGH_WIND", "HIGH_SWELL")
+        data_confidence = self._compute_data_confidence(
+            source_mode=source_mode,
+            climatology_mode=climatology_mode,
+            bft_mode=bft_mode,
+            bft_ok=bft_ok,
+            polygon_metrics=polygon_metrics,
+            marine_mode=marine_mode,
+        )
+        poly_digest = polygon_metrics["polygon_hash"] if polygon_metrics else "POINT"
+        proof_payload = f"{self.SUBSYSTEM_ID}:{asset_id}:{lat:.4f}:{lng:.4f}:{poly_digest}:{hazard_type}:{severity}:{now_iso}"
         proof_hash = "0x" + hashlib.sha256(proof_payload.encode()).hexdigest()
 
-        return {
+        result = {
             "subsystem": self.SUBSYSTEM_ID,
             "schema_version": UNIFIED_TRADE_HAZARD_SCHEMA["schema_version"],
             "asset_id": asset_id,
             "asset_type": asset_type.upper(),
             "commodity": commodity.upper(),
             "location": {"lat": lat, "lng": lng, "region_id": region_id},
+            "polygon_metrics": polygon_metrics,
             "source_mode": source_mode,
             "bft_mode": bft_mode,
             "telemetry": weather,
+            "marine_telemetry": marine_data,
             "hazard_type": hazard_type,
             "severity_score": severity,
             "trade_action": trade_action,
             "force_majeure_eligible": force_majeure,
+            "data_confidence": data_confidence,
             "impact_assessment": impact["impact_assessment"],
             "eudr_compliant": eudr_compliant,
             "eudr_verdict": eudr_verdict,
@@ -554,32 +869,46 @@ class TradeClimateOracle:
             "oracle_proof": proof_hash,
             "timestamp": now_iso,
         }
+        if self.store is not None:
+            self.store.record_oracle_proof(result)
+        if self.webhook_dispatcher is not None:
+            self.webhook_dispatcher.notify_if_needed(result)
+        return result
 
     def assess_route(self, waypoints: List[Dict[str, Any]], use_live_feed: bool = True) -> Dict[str, Any]:
-        """Evaluate an end-to-end multi-waypoint trade route (e.g., Mine -> Port -> Port) in parallel."""
-        def _eval_wp(item: Tuple[int, Dict[str, Any]]) -> Dict[str, Any]:
-            idx, wp = item
+        """Evaluate an end-to-end multi-waypoint trade route concurrently while preserving order."""
+
+        def _eval_waypoint(idx_wp: Tuple[int, Dict[str, Any]]) -> Dict[str, Any]:
+            idx, wp = idx_wp
             return self.assess_asset(
                 asset_id=wp.get("asset_id", f"WP-{idx + 1}"),
-                lat=wp["lat"],
-                lng=wp["lng"],
+                lat=wp.get("lat"),
+                lng=wp.get("lng"),
                 asset_type=wp.get("asset_type", "PORT"),
                 commodity=wp.get("commodity", "GENERAL"),
                 region_id=wp.get("region_id"),
                 polygon_id=wp.get("polygon_id"),
+                geojson_polygon=wp.get("geojson_polygon"),
                 canopy_loss_pct=float(wp.get("canopy_loss_pct", 0.0)),
                 use_live_feed=use_live_feed,
             )
 
-        if len(waypoints) > 1 and use_live_feed:
-            with ThreadPoolExecutor(max_workers=min(8, len(waypoints))) as pool:
-                assessments = list(pool.map(_eval_wp, enumerate(waypoints)))
+        if len(waypoints) <= 1:
+            assessments = [_eval_waypoint((0, waypoints[0]))] if waypoints else []
         else:
-            assessments = [_eval_wp((idx, wp)) for idx, wp in enumerate(waypoints)]
+            max_workers = min(8, len(waypoints))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                assessments = list(pool.map(_eval_waypoint, enumerate(waypoints)))
 
         max_severity = max((a["severity_score"] for a in assessments), default=0.0)
         total_delay_days = round(sum(a["impact_assessment"]["estimated_delay_days"] for a in assessments), 1)
         min_capacity_pct = min((a["impact_assessment"]["throughput_capacity_pct"] for a in assessments), default=100.0)
+        min_confidence = min((a["data_confidence"]["score"] for a in assessments), default=1.0)
+        route_exec = (
+            "MANUAL_REVIEW"
+            if any(a["data_confidence"]["recommended_execution"] == "MANUAL_REVIEW" for a in assessments)
+            else "AUTO"
+        )
 
         any_hold = any(a["trade_action"] == "HOLD_COMPLIANCE" for a in assessments)
         any_reroute = any(a["trade_action"] == "REROUTE" for a in assessments)
@@ -598,10 +927,37 @@ class TradeClimateOracle:
             "subsystem": self.SUBSYSTEM_ID,
             "waypoint_count": len(assessments),
             "route_trade_action": route_action,
+            "recommended_execution": route_exec,
+            "min_confidence_score": min_confidence,
             "max_severity_score": max_severity,
             "estimated_total_delay_days": total_delay_days,
             "bottleneck_capacity_pct": min_capacity_pct,
             "all_eudr_compliant": all(a["eudr_compliant"] for a in assessments),
             "force_majeure_triggered": any(a["force_majeure_eligible"] for a in assessments),
             "waypoints": assessments,
+        }
+
+    def get_operational_metrics(self) -> Dict[str, Any]:
+        """Return live feed health, fallback ratio, cache utilization, and cooldown state."""
+        now = time.time()
+        with self._metrics_lock:
+            counts = dict(self._metrics)
+            active_cooldowns = {
+                k: round(v - now, 1) for k, v in self._cooldown_until.items() if v > now
+            }
+
+        live_attempts = counts["live_open_meteo_ok"] + counts["open_meteo_fallbacks"]
+        fallback_ratio = round(counts["open_meteo_fallbacks"] / live_attempts, 3) if live_attempts > 0 else 0.0
+
+        return {
+            "counts": counts,
+            "open_meteo_fallback_ratio": fallback_ratio,
+            "degraded_feeds": bool(active_cooldowns) or (live_attempts >= 3 and fallback_ratio >= 0.5),
+            "active_cooldowns_sec": active_cooldowns,
+            "caches": {
+                "weather": self._weather_cache.stats(),
+                "marine": self._marine_cache.stats(),
+                "nasa_daily": self._nasa_daily_cache.stats(),
+                "climatology": self._climatology_cache.stats(),
+            },
         }
