@@ -605,36 +605,107 @@ def get_llms_txt():
 MCP_TOOLS_SPEC: List[Dict[str, Any]] = [
     {
         "name": "assess_climate_asset",
-        "description": "Evaluate real-time physical climate disruption, BFT consensus (Open-Meteo ECMWF + NASA POWER MERRA-2), and EUDR compliance for a trade asset (mine, port, farm, smelter, or warehouse).",
+        "title": "Assess Single Trade Asset Climate & EUDR Risk",
+        "description": (
+            "Read-only evaluation of real-time physical climate disruption, multi-source BFT weather consensus "
+            "(Open-Meteo ECMWF vs. NASA POWER MERRA-2), and advisory EU 2023/1115 (EUDR) deforestation compliance "
+            "for a single mine, port, farm, smelter, or warehouse. Queries live external feeds (cached 15 min) with "
+            "no side effects. Returns `trade_action` (CLEAR | CAUTION | REROUTE | HOLD_COMPLIANCE), `hazard_score` (0-1), "
+            "`bft_verified`, `impact_assessment`, and cryptographic `proof_digest`. "
+            "Use this for a single location; call `list_trade_hub_presets` first to discover preset coordinates, "
+            "use `assess_supply_chain_route` for multi-stop routes, or `audit_eudr_polygon` for standalone EUDR checks."
+        ),
+        "annotations": {
+            "title": "Assess Single Trade Asset Climate & EUDR Risk",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
-                "asset_id": {"type": "string", "description": "Unique asset identifier (e.g. PORT-PA-PANAMA)"},
-                "lat": {"type": "number", "description": "Latitude (-90 to 90)"},
-                "lng": {"type": "number", "description": "Longitude (-180 to 180)"},
-                "asset_type": {"type": "string", "default": "PORT", "enum": ["MINE", "PORT", "FARM", "SMELTER", "WAREHOUSE"]},
-                "commodity": {"type": "string", "default": "GENERAL"},
-                "canopy_loss_pct": {"type": "number", "default": 0.0},
+                "asset_id": {
+                    "type": "string",
+                    "description": "Unique identifier for the facility or hub (e.g., 'PORT-PA-PANAMA' or 'MINE-CL-ATACAMA'). Obtain preset IDs via `list_trade_hub_presets`.",
+                },
+                "lat": {
+                    "type": "number",
+                    "minimum": -90.0,
+                    "maximum": 90.0,
+                    "description": "WGS84 decimal latitude in degrees (-90.0 to 90.0, e.g., 9.10 for Panama Canal).",
+                },
+                "lng": {
+                    "type": "number",
+                    "minimum": -180.0,
+                    "maximum": 180.0,
+                    "description": "WGS84 decimal longitude in degrees (-180.0 to 180.0, e.g., -79.92 for Panama Canal).",
+                },
+                "asset_type": {
+                    "type": "string",
+                    "default": "PORT",
+                    "enum": ["MINE", "PORT", "FARM", "SMELTER", "WAREHOUSE"],
+                    "description": "Operational facility category used to calibrate climate thresholds (default: 'PORT').",
+                },
+                "commodity": {
+                    "type": "string",
+                    "default": "GENERAL",
+                    "description": "Primary commodity handled at the site (e.g., 'LITHIUM', 'COPPER', 'SOYBEAN', 'MARITIME_CORRIDOR', 'GRAIN_EXPORT', 'SEMICONDUCTOR'; default: 'GENERAL').",
+                },
+                "canopy_loss_pct": {
+                    "type": "number",
+                    "minimum": 0.0,
+                    "maximum": 100.0,
+                    "default": 0.0,
+                    "description": "Observed post-2020 forest canopy loss percentage (0.0 to 100.0, default: 0.0). Values > 1.0% trigger EUDR HOLD_COMPLIANCE.",
+                },
             },
             "required": ["asset_id", "lat", "lng"],
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "asset_id": {"type": "string", "description": "Evaluated asset identifier."},
+                "trade_action": {"type": "string", "enum": ["CLEAR", "CAUTION", "REROUTE", "HOLD_COMPLIANCE"], "description": "Recommended trade clearance action."},
+                "hazard_score": {"type": "number", "description": "Normalized composite climate hazard score (0.0 to 1.0)."},
+                "bft_verified": {"type": "boolean", "description": "True when ECMWF and NASA POWER agree within BFT tolerance."},
+                "impact_assessment": {"type": "object", "description": "Asset/commodity-calibrated operational impact and estimated delay days."},
+                "proof_digest": {"type": "string", "description": "SHA-256 cryptographic digest of the assessment payload."},
+            },
         },
     },
     {
         "name": "assess_supply_chain_route",
-        "description": "Evaluate an end-to-end multi-waypoint supply chain route (e.g. Mine -> Port -> Destination) in parallel for climate delays and compliance holds.",
+        "title": "Assess Multi-Waypoint Supply Chain Climate Route",
+        "description": (
+            "Read-only parallel evaluation of an ordered multi-waypoint supply chain route (e.g., Mine -> Export Port -> Destination) "
+            "for physical climate disruption, maritime transit delays, and EUDR compliance holds. Queries live ECMWF + NASA POWER feeds "
+            "concurrently without side effects; if any single waypoint fails upstream, it falls back safely without aborting the route. "
+            "Returns aggregate `route_action` (worst-case CLEAR | CAUTION | REROUTE | HOLD_COMPLIANCE), cumulative delay estimate, and "
+            "ordered per-waypoint assessments. Use this for 2+ connected stops; use `assess_climate_asset` for a single site."
+        ),
+        "annotations": {
+            "title": "Assess Multi-Waypoint Supply Chain Climate Route",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
                 "waypoints": {
                     "type": "array",
+                    "minItems": 1,
+                    "description": "Ordered list of supply chain stops from origin to destination. Order is preserved in the response.",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "asset_id": {"type": "string"},
-                            "lat": {"type": "number"},
-                            "lng": {"type": "number"},
-                            "asset_type": {"type": "string", "default": "PORT"},
-                            "commodity": {"type": "string", "default": "GENERAL"},
+                            "asset_id": {"type": "string", "description": "Unique identifier for this waypoint (e.g., 'MINE-CL-ATACAMA')."},
+                            "lat": {"type": "number", "minimum": -90.0, "maximum": 90.0, "description": "WGS84 decimal latitude (-90.0 to 90.0)."},
+                            "lng": {"type": "number", "minimum": -180.0, "maximum": 180.0, "description": "WGS84 decimal longitude (-180.0 to 180.0)."},
+                            "asset_type": {"type": "string", "default": "PORT", "enum": ["MINE", "PORT", "FARM", "SMELTER", "WAREHOUSE"], "description": "Facility type for threshold calibration (default: 'PORT')."},
+                            "commodity": {"type": "string", "default": "GENERAL", "description": "Commodity transported through this stop (default: 'GENERAL')."},
                         },
                         "required": ["asset_id", "lat", "lng"],
                     },
@@ -642,26 +713,114 @@ MCP_TOOLS_SPEC: List[Dict[str, Any]] = [
             },
             "required": ["waypoints"],
         },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "route_action": {"type": "string", "enum": ["CLEAR", "CAUTION", "REROUTE", "HOLD_COMPLIANCE"], "description": "Aggregate worst-case decision across all waypoints."},
+                "waypoint_count": {"type": "integer", "description": "Number of evaluated waypoints."},
+                "waypoints": {"type": "array", "items": {"type": "object"}, "description": "Ordered per-waypoint climate and compliance evaluations."},
+            },
+        },
     },
     {
         "name": "audit_eudr_polygon",
-        "description": "Audit a farm polygon for EU Regulation 2023/1115 (EUDR) deforestation-free compliance.",
+        "title": "Audit Farm Polygon for EUDR Deforestation Compliance",
+        "description": (
+            "Read-only deterministic EU Regulation 2023/1115 (EUDR) deforestation-free compliance check for a farm polygon. "
+            "Does not submit to TRACES-NT or write binding legal certifications. Evaluates observed post-2020 canopy loss "
+            "against the 1.0% threshold and returns `is_compliant` (boolean), `risk_score` (0.0-1.0), and `verdict` "
+            "(COMPLIANT | NON_COMPLIANT_DEFORESTATION). Use this for fast standalone EUDR checks; use `assess_climate_asset` "
+            "when you also need live weather and physical hazard telemetry."
+        ),
+        "annotations": {
+            "title": "Audit Farm Polygon for EUDR Deforestation Compliance",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
-                "region_id": {"type": "string"},
-                "polygon_id": {"type": "string"},
-                "canopy_loss_pct": {"type": "number"},
+                "region_id": {
+                    "type": "string",
+                    "description": "Agricultural basin or regulatory region identifier (e.g., 'BRAZIL_MATO_GROSSO_SOY', 'SE_ASIA_SULAWESI').",
+                },
+                "polygon_id": {
+                    "type": "string",
+                    "description": "Unique identifier of the farm or plot polygon being audited (e.g., 'FARM-BR-8891').",
+                },
+                "canopy_loss_pct": {
+                    "type": "number",
+                    "minimum": 0.0,
+                    "maximum": 100.0,
+                    "description": "Measured post-2020-12-31 forest canopy cover loss percentage (0.0 to 100.0). Threshold: <= 1.0% passes compliance; > 1.0% fails.",
+                },
             },
             "required": ["region_id", "polygon_id", "canopy_loss_pct"],
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "is_compliant": {"type": "boolean", "description": "True if polygon meets EU 2023/1115 deforestation-free threshold."},
+                "risk_score": {"type": "number", "description": "Normalized EUDR compliance risk score (0.0 to 1.0)."},
+                "verdict": {"type": "string", "description": "Deterministic compliance verdict string."},
+            },
         },
     },
     {
         "name": "list_trade_hub_presets",
-        "description": "List pre-configured global critical-minerals mines, maritime corridors, semiconductor fabs, and EUDR export hubs.",
+        "title": "List Global Trade Hub & Commodity Presets",
+        "description": (
+            "Read-only static catalog returning pre-configured global critical-mineral mines, maritime transit corridors "
+            "(e.g., Panama Canal), semiconductor fabs, and EUDR agricultural export polygons (~8 entries). No external network "
+            "calls or side effects. Each entry includes `asset_id`, `name`, `asset_type`, `commodity`, `region_id`, `lat`, and `lng`. "
+            "Call this discovery tool first before `assess_climate_asset` or `assess_supply_chain_route` when coordinates are unknown."
+        ),
+        "annotations": {
+            "title": "List Global Trade Hub & Commodity Presets",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {"type": "object", "properties": {}},
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "presets": {
+                    "type": "array",
+                    "description": "List of preset trade hubs with coordinates and commodity metadata.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "asset_id": {"type": "string"},
+                            "name": {"type": "string"},
+                            "asset_type": {"type": "string"},
+                            "commodity": {"type": "string"},
+                            "lat": {"type": "number"},
+                            "lng": {"type": "number"},
+                        },
+                    },
+                }
+            },
+        },
     },
 ]
+
+
+@app.get("/privacy", response_class=PlainTextResponse, tags=["Standards"], include_in_schema=False)
+def get_privacy_policy():
+    """Public privacy policy for MCP connector directories (Glama / Claude)."""
+    return (
+        "Privacy Policy - Trade-Enabling Climate & Compliance Oracle (A.GRID Protocol)\n\n"
+        "1. Data Collected: Only request parameters (geospatial coordinates, asset types, and EUDR polygon metrics) "
+        "needed to compute real-time climate and compliance assessments.\n"
+        "2. No Personal Data: This MCP server does not collect, sell, or store personal user identities or credentials.\n"
+        "3. Telemetry & Audit: Operational request logs and SHA-256 oracle proof digests are retained strictly for "
+        "uptime monitoring and verifiable attestation.\n"
+        "4. Contact: nohosa001@gmail.com\n"
+    )
 
 
 @app.get("/mcp/.well-known/glama.json", tags=["MCP"], include_in_schema=False)
