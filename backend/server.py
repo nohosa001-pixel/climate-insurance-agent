@@ -581,13 +581,16 @@ def get_agent_card(request: Request):
 def get_llms_txt():
     """LLM-readable capability and x402 pricing index."""
     return (
-        "# Trade-Enabling Climate & Compliance Oracle (x402 v2)\n\n"
+        "# Trade-Enabling Climate & Compliance Oracle (x402 v2 + MCP)\n\n"
         "Multi-source BFT physical climate disruption (Open-Meteo ECMWF + NASA POWER MERRA-2), "
         "maritime corridor delay, and EUDR deforestation compliance oracle.\n\n"
         "## x402 Bazaar Endpoints (Base / Polygon / Arbitrum / Solana USDC)\n"
         "- POST /api/v1/bazaar/assess-asset ($0.005 USDC): Single mine, port, farm, or fab climate & EUDR risk\n"
         "- POST /api/v1/bazaar/assess-route ($0.015 USDC): Multi-waypoint supply chain route risk in parallel\n"
         "- POST /api/v1/bazaar/eudr-audit ($0.005 USDC): EUDR deforestation polygon compliance audit\n\n"
+        "## Remote MCP Server (Streamable HTTP JSON-RPC 2.0)\n"
+        "- POST /mcp (initialize, tools/list, tools/call)\n"
+        "- GET /.well-known/mcp/server-card.json\n\n"
         "## Discovery & Verification\n"
         "- /.well-known/x402.json\n"
         "- /.well-known/x402-payto.json\n"
@@ -596,6 +599,195 @@ def get_llms_txt():
         "- /openapi.json\n"
         "- /health\n"
     )
+
+
+# --- Remote MCP (Model Context Protocol) Streamable HTTP JSON-RPC 2.0 ---
+MCP_TOOLS_SPEC: List[Dict[str, Any]] = [
+    {
+        "name": "assess_climate_asset",
+        "description": "Evaluate real-time physical climate disruption, BFT consensus (Open-Meteo ECMWF + NASA POWER MERRA-2), and EUDR compliance for a trade asset (mine, port, farm, smelter, or warehouse).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "asset_id": {"type": "string", "description": "Unique asset identifier (e.g. PORT-PA-PANAMA)"},
+                "lat": {"type": "number", "description": "Latitude (-90 to 90)"},
+                "lng": {"type": "number", "description": "Longitude (-180 to 180)"},
+                "asset_type": {"type": "string", "default": "PORT", "enum": ["MINE", "PORT", "FARM", "SMELTER", "WAREHOUSE"]},
+                "commodity": {"type": "string", "default": "GENERAL"},
+                "canopy_loss_pct": {"type": "number", "default": 0.0},
+            },
+            "required": ["asset_id", "lat", "lng"],
+        },
+    },
+    {
+        "name": "assess_supply_chain_route",
+        "description": "Evaluate an end-to-end multi-waypoint supply chain route (e.g. Mine -> Port -> Destination) in parallel for climate delays and compliance holds.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "waypoints": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "asset_id": {"type": "string"},
+                            "lat": {"type": "number"},
+                            "lng": {"type": "number"},
+                            "asset_type": {"type": "string", "default": "PORT"},
+                            "commodity": {"type": "string", "default": "GENERAL"},
+                        },
+                        "required": ["asset_id", "lat", "lng"],
+                    },
+                },
+            },
+            "required": ["waypoints"],
+        },
+    },
+    {
+        "name": "audit_eudr_polygon",
+        "description": "Audit a farm polygon for EU Regulation 2023/1115 (EUDR) deforestation-free compliance.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "region_id": {"type": "string"},
+                "polygon_id": {"type": "string"},
+                "canopy_loss_pct": {"type": "number"},
+            },
+            "required": ["region_id", "polygon_id", "canopy_loss_pct"],
+        },
+    },
+    {
+        "name": "list_trade_hub_presets",
+        "description": "List pre-configured global critical-minerals mines, maritime corridors, semiconductor fabs, and EUDR export hubs.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
+
+
+@app.get("/.well-known/mcp/server-card.json", tags=["MCP"])
+@app.get("/.well-known/mcp.json", tags=["MCP"])
+def get_mcp_server_card(request: Request):
+    """Standard Model Context Protocol (MCP) server card for remote discovery."""
+    domain = request.url.hostname or "climate-insurance-agent-7qxtp3324q-du.a.run.app"
+    base_url = f"{request.url.scheme}://{request.url.netloc}" if request.url.netloc else f"https://{domain}"
+    return {
+        "name": "climate-insurance-agent",
+        "version": app.version,
+        "description": "Physical Climate, EUDR Deforestation & Supply-Chain Disruption Oracle (x402 v2 + MCP).",
+        "transport": {
+            "type": "streamable-http",
+            "endpoint": f"{base_url}/mcp",
+        },
+        "capabilities": {"tools": True, "resources": False, "prompts": False},
+        "tools": [t["name"] for t in MCP_TOOLS_SPEC],
+        "x402Manifest": f"{base_url}/.well-known/x402.json",
+    }
+
+
+@app.get("/mcp", tags=["MCP"])
+def mcp_info(request: Request):
+    """MCP Streamable HTTP discovery metadata for uptime monitors and inspectors."""
+    domain = request.url.hostname or "climate-insurance-agent-7qxtp3324q-du.a.run.app"
+    base_url = f"{request.url.scheme}://{request.url.netloc}" if request.url.netloc else f"https://{domain}"
+    return {
+        "protocol": "mcp",
+        "protocolVersion": "2025-03-26",
+        "serverInfo": {"name": "climate-insurance-agent", "version": app.version},
+        "endpoint": f"{base_url}/mcp",
+        "tools": [t["name"] for t in MCP_TOOLS_SPEC],
+    }
+
+
+@app.post("/mcp", tags=["MCP"])
+async def mcp_jsonrpc_handler(request: Request):
+    """Streamable HTTP JSON-RPC 2.0 handler for Model Context Protocol (MCP) clients."""
+    import json as _json
+
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse(
+            status_code=400,
+            content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
+        )
+
+    req_id = payload.get("id")
+    method = payload.get("method", "")
+    params = payload.get("params") or {}
+
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "climate-insurance-agent", "version": app.version},
+            },
+        }
+    if method in ("notifications/initialized", "initialized"):
+        return JSONResponse(status_code=202, content={"status": "accepted"})
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS_SPEC}}
+    if method == "tools/call":
+        tool_name = params.get("name", "")
+        args = params.get("arguments") or {}
+        try:
+            if tool_name == "list_trade_hub_presets":
+                result_obj = {"presets": trade_oracle.presets}
+            elif tool_name == "assess_climate_asset":
+                result_obj = trade_oracle.assess_asset(
+                    asset_id=str(args.get("asset_id", "ASSET-1")),
+                    lat=float(args["lat"]),
+                    lng=float(args["lng"]),
+                    asset_type=str(args.get("asset_type", "PORT")),
+                    commodity=str(args.get("commodity", "GENERAL")),
+                    canopy_loss_pct=float(args.get("canopy_loss_pct", 0.0)),
+                    use_live_feed=bool(args.get("use_live_feed", True)),
+                )
+            elif tool_name == "assess_supply_chain_route":
+                result_obj = trade_oracle.assess_route(
+                    waypoints=list(args.get("waypoints") or []),
+                    use_live_feed=bool(args.get("use_live_feed", True)),
+                )
+            elif tool_name == "audit_eudr_polygon":
+                passed, risk, verdict = security_gate.audit_eudr_compliance(
+                    region_id=str(args["region_id"]),
+                    farm_polygon_id=str(args["polygon_id"]),
+                    canopy_cover_loss_pct=float(args["canopy_loss_pct"]),
+                )
+                result_obj = {"is_compliant": passed, "risk_score": risk, "verdict": verdict}
+            else:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": f"Unknown tool: {tool_name}"},
+                }
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": _json.dumps(result_obj, ensure_ascii=False)}],
+                    "isError": False,
+                },
+            }
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": f"Tool execution error: {exc}"}],
+                    "isError": True,
+                },
+            }
+
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
 
 
 if __name__ == "__main__":

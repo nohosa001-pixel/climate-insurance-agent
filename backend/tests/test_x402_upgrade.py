@@ -71,3 +71,40 @@ def test_bazaar_eudr_audit_works():
     body = res.json()
     assert "is_compliant" in body
     assert "verdict" in body
+
+
+def test_remote_mcp_server_card_and_jsonrpc():
+    card = client.get("/.well-known/mcp/server-card.json")
+    assert card.status_code == 200
+    assert "assess_climate_asset" in card.json()["tools"]
+    assert client.get("/.well-known/mcp.json").status_code == 200
+    assert client.get("/mcp").status_code == 200
+
+    init = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+    assert init.status_code == 200
+    assert init.json()["result"]["serverInfo"]["name"] == "climate-insurance-agent"
+
+    listed = client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    assert listed.status_code == 200
+    names = {t["name"] for t in listed.json()["result"]["tools"]}
+    assert {"assess_climate_asset", "assess_supply_chain_route", "audit_eudr_polygon", "list_trade_hub_presets"} <= names
+
+    called = client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "audit_eudr_polygon",
+                "arguments": {
+                    "region_id": "BRAZIL_MATO_GROSSO_SOY",
+                    "polygon_id": "FARM-BR-8891",
+                    "canopy_loss_pct": 0.4,
+                },
+            },
+        },
+    )
+    assert called.status_code == 200
+    assert called.json()["result"]["isError"] is False
+
