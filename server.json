@@ -3,7 +3,7 @@
   "name": "io.github.nohosa001-pixel/climate-insurance-agent",
   "title": "Trade-Enabling Climate & Compliance Oracle",
   "description": "BFT physical climate disruption (ECMWF + NASA POWER), corridor delay & EUDR x402 USDC oracle.",
-  "version": "3.5.0",
+  "version": "3.5.1",
   "repository": {
     "url": "https://github.com/nohosa001-pixel/climate-insurance-agent",
     "source": "github"
@@ -12,6 +12,10 @@
     {
       "type": "streamable-http",
       "url": "https://climate-insurance-agent-212942243360.asia-northeast3.run.app/mcp"
+    },
+    {
+      "type": "streamable-http",
+      "url": "https://climate-insurance-agent-7qxtp3324q-du.a.run.app/mcp"
     }
   ]
 }
