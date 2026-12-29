@@ -1,0 +1,26 @@
+{
+  "$schema": "https://glama.ai/mcp/schemas/server.json",
+  "maintainers": [
+    "nohosa001-pixel"
+  ],
+  "name": "climate-insurance-agent",
+  "displayName": "Trade-Enabling Climate & Compliance Oracle (climate-insurance-agent)",
+  "description": "Real-time physical climate disruption (ECMWF + NASA POWER BFT consensus), multi-waypoint maritime corridor delay, and EUDR deforestation risk MCP server with pay-per-call x402 USDC settlement across Base, Polygon, Arbitrum, and Solana.",
+  "homepage": "https://climate-insurance-agent-212942243360.asia-northeast3.run.app",
+  "transport": {
+    "type": "http",
+    "url": "https://climate-insurance-agent-212942243360.asia-northeast3.run.app/mcp"
+  },
+  "endpoints": {
+    "mcp": "https://climate-insurance-agent-212942243360.asia-northeast3.run.app/mcp",
+    "openapi": "https://climate-insurance-agent-212942243360.asia-northeast3.run.app/openapi.json",
+    "docs": "https://climate-insurance-agent-212942243360.asia-northeast3.run.app/docs"
+  },
+  "categories": [
+    "weather-services",
+    "logistics-and-shipping",
+    "legal-and-compliance",
+    "climate-and-earth-data",
+    "web3-x402"
+  ]
+}
