@@ -498,6 +498,16 @@ def get_x402_manifest(request: Request):
     }
 
 
+@app.get("/api/v1/federation/cleanweb-intel", tags=["Standards"])
+def get_climate_cleanweb_intel(refresh: bool = False):
+    """Returns CleanWeb's quarantined multi-domain intelligence feed (science, policy, economics) synced for Climate Oracle."""
+    from cleanweb_intel_consumer import CleanWebSisterIntelClient
+    global _CLIMATE_CW_CLIENT
+    if "_CLIMATE_CW_CLIENT" not in globals():
+        _CLIMATE_CW_CLIENT = CleanWebSisterIntelClient("climate")
+    return _CLIMATE_CW_CLIENT.sync_now() if refresh else _CLIMATE_CW_CLIENT.get_cached()
+
+
 @app.get("/.well-known/x402-payto.json", tags=["Standards"])
 @app.get("/.well-known/x402-payto", tags=["Standards"], include_in_schema=False)
 def get_x402_payto_proof(request: Request):
